@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <dirent.h>
+#include <vector>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_http_server.h>
@@ -193,11 +194,12 @@ inline bool SafePath(const std::string& p) {
 
 inline esp_err_t WebFiles(httpd_req_t* r) {
     if (!WebAuth(r)) return Deny(r);
-    char q[32] = "", act[8] = "", enc[768] = "";
+    char q[32] = "", act[8] = "";
+    std::vector<char> enc(768, 0), buf(1024);      // على الـ heap: حد الـ stack هنا 1536
     httpd_req_get_url_query_str(r, q, sizeof(q));
     httpd_query_key_value(q, "do", act, sizeof(act));
-    if (httpd_req_get_hdr_value_str(r, "X-Path", enc, sizeof(enc)) != ESP_OK) return ESP_FAIL;
-    std::string p = UrlDecode(enc), cmd = act;
+    if (httpd_req_get_hdr_value_str(r, "X-Path", enc.data(), enc.size()) != ESP_OK) return ESP_FAIL;
+    std::string p = UrlDecode(enc.data()), cmd = act;
     if (!sd_ok || !SafePath(p)) return ESP_FAIL;
     std::string full = p == "/" ? std::string("/sdcard") : Path(p);
 
@@ -231,10 +233,9 @@ inline esp_err_t WebFiles(httpd_req_t* r) {
         FILE* f = fopen(full.c_str(), "rb");
         if (!f) return ESP_FAIL;
         httpd_resp_set_type(r, "application/octet-stream");
-        char buf[1024];
         size_t n;
         esp_err_t res = ESP_OK;
-        while (res == ESP_OK && (n = fread(buf, 1, sizeof(buf), f)) > 0) res = httpd_resp_send_chunk(r, buf, n);
+        while (res == ESP_OK && (n = fread(buf.data(), 1, buf.size(), f)) > 0) res = httpd_resp_send_chunk(r, buf.data(), n);
         fclose(f);
         return res == ESP_OK ? httpd_resp_send_chunk(r, nullptr, 0) : ESP_FAIL;
     }
@@ -247,13 +248,12 @@ inline esp_err_t WebFiles(httpd_req_t* r) {
         std::string part = full + ".part";
         FILE* f = fopen(part.c_str(), "wb");
         if (!f) return ESP_FAIL;
-        char buf[1024];
         size_t left = r->content_len;
         int timeouts = 0;
         while (left > 0) {
-            int n = httpd_req_recv(r, buf, left < sizeof(buf) ? left : sizeof(buf));
+            int n = httpd_req_recv(r, buf.data(), left < buf.size() ? left : buf.size());
             if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
-            if (n <= 0 || fwrite(buf, 1, n, f) != (size_t)n) break;
+            if (n <= 0 || fwrite(buf.data(), 1, n, f) != (size_t)n) break;
             left -= n;
         }
         bool ok = fclose(f) == 0 && left == 0;
@@ -278,26 +278,26 @@ inline esp_err_t WebOta(httpd_req_t* r) {
     const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
     if (!part || r->content_len < 1024 || r->content_len > part->size) return ESP_FAIL;
     esp_ota_handle_t h = 0;
-    char buf[1024];
+    std::vector<char> buf(1024);
     size_t left = r->content_len, have = 0;
     int timeouts = 0;
     bool first = true, ok = true;
     while (ok && left > 0) {
-        size_t room = sizeof(buf) - have;
-        int n = httpd_req_recv(r, buf + have, left < room ? left : room);
+        size_t room = buf.size() - have;
+        int n = httpd_req_recv(r, buf.data() + have, left < room ? left : room);
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
         if (n <= 0) { ok = false; break; }
         have += n;
         left -= n;
-        if (have < sizeof(buf) && left > 0) continue;
+        if (have < buf.size() && left > 0) continue;
         if (first) {
             // علامة وصف التطبيق عند 32: ترفض الملف المدمج وأى ملف غلط
             static const unsigned char magic[4] = {0x32, 0x54, 0xCD, 0xAB};
-            ok = (unsigned char)buf[0] == 0xE9 && memcmp(buf + 32, magic, 4) == 0 &&
+            ok = (unsigned char)buf[0] == 0xE9 && memcmp(buf.data() + 32, magic, 4) == 0 &&
                  esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h) == ESP_OK;
             first = false;
         }
-        ok = ok && esp_ota_write(h, buf, have) == ESP_OK;
+        ok = ok && esp_ota_write(h, buf.data(), have) == ESP_OK;
         have = 0;
     }
     if (ok) ok = esp_ota_end(h) == ESP_OK && esp_ota_set_boot_partition(part) == ESP_OK;
